@@ -1,0 +1,25 @@
+{
+  "name": "cmh-uptime",
+  "private": true,
+  "description": "CMH Digital Solutions' uptime check: a scheduled GitHub Actions workflow that alerts Teams (AD-87).",
+  "type": "module",
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "test": "node --test --experimental-test-coverage --test-coverage-include=check.mjs --test-coverage-lines=90 --test-coverage-branches=90 --test-coverage-functions=90 \"test/*.test.mjs\"",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "26.13.1",
+      "onFail": "download"
+    }
+  },
+  "devDependencies": {
+    "oxfmt": "0.79.0"
+  }
+}

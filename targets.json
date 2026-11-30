@@ -1,0 +1,7 @@
+[
+  {
+    "name": "CMH website",
+    "url": "https://cmhdigital.com.au/",
+    "expect": { "status": 503, "contains": "This site is currently unavailable" }
+  }
+]

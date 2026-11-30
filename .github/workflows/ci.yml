@@ -1,0 +1,43 @@
+# Pull request checks: the org's shared ci.yml in the .github repository (decision E13).
+#
+# This file is identical in every CMH repository (AD-79). Change the checks in .github, never here.
+#
+# The job id must stay `ci`: GitHub names the required check "<this job id> / gate", and the org-standard
+# ruleset requires `ci / gate`. Renaming the job leaves every pull request waiting on a check that never
+# reports.
+#
+# Pinned by commit; Renovate moves the pin. The Node version comes from package.json
+# `devEngines.runtime`, never from this file (AD-79, D7).
+#
+# Pull requests only, not pushes to main: the org ruleset org-standard lets nothing reach main except a squash merge
+# of a pull request whose `ci / gate` passed on a branch up to date with main, so the merged tree is the tree already
+# checked. A second run after the merge billed 4 to 5 minutes to check it again (Cody, 27 November 2026). A partner
+# can still start a run on any branch by hand (workflow_dispatch).
+#
+# Not on a draft: a draft pull request runs nothing until it is marked ready for review (ready_for_review), then runs
+# on every push like any other. Agents check their work with local CI before pushing, so a draft gains little from a
+# run, and one pushed as work in progress billed a run a push (Cody, 28 November 2026). The skipped run bills no
+# minutes and reports no `ci / gate`, so a draft's commit can't satisfy the required check.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+    # GitHub's default types, plus ready_for_review: the first run of a draft marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    if: ${{ !github.event.pull_request.draft }}
+    uses: CMH-Digital-Solutions/.github/.github/workflows/ci.yml@7658aedf333284f3b09a1f337c7c3b289e43c4e8 # v1.28.0
+    permissions:
+      contents: read
+    secrets:
+      ci-reader-key: ${{ secrets.CMH_CI_READER_PRIVATE_KEY }}
