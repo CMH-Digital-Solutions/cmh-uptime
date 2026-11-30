@@ -6,9 +6,11 @@
 //   node check.mjs [--state <file>] [--targets <file>]     check every target (the scheduled run)
 //   node check.mjs --monthly [--state <file>] [...]         post the monthly "checks are running" card
 //
-// The Teams flow's URL is the secret TEAMS_ALERTS_WEBHOOK_URL (the same router flow as the platform's mail Worker,
-// AD-89 Q4). Without it the check still runs and logs, and says the card wasn't posted. A card the flow refuses fails
-// the run, so GitHub emails the workflow's owner.
+// Cards go through the CMH Ops bot (AD-101 as amended 30 Nov 2026): the check posts each card's fields to the
+// cmh-ops Worker's POST /uptime (CMH_OPS_URL) with a GitHub Actions OIDC token, which proves the request is this
+// repository's uptime workflow running on main; no secret is stored. The bot posts down and recovery cards to Alerts
+// and the monthly card to Operations. Without a token or the URL (run outside GitHub Actions) the check still runs and
+// logs, and says the card wasn't posted. A card cmh-ops refuses fails the run, so GitHub emails the workflow's owner.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -16,6 +18,8 @@ import { dirname } from 'node:path';
 // Two failures in a row before an alert: one failed fetch from a shared runner is too often the runner's own network.
 export const FAILURES_BEFORE_ALERT = 2;
 const TIMEOUT_MS = 15_000;
+/** The audience cmh-ops accepts (workers/ops/src/alerts.ts, UPTIME_AUDIENCE). */
+export const AUDIENCE = 'cmh-ops';
 
 /**
  * The targets: [{ name, url, expect? }], each an https address. Without `expect`, a target is up when it answers 2xx or
@@ -54,6 +58,7 @@ export function next(target, state, result, now) {
   if (result.up) {
     const card = s.downSince
       ? {
+          kind: 'up',
           title: `Back up: ${target.name}`,
           severity: 'good',
           facts: [`${target.url} answers again.`, `It was down from ${s.downSince} (UTC).`],
@@ -67,6 +72,7 @@ export function next(target, state, result, now) {
     return {
       state: { failures, downSince: now },
       card: {
+        kind: 'down',
         title: `Down: ${target.name}`,
         severity: 'attention',
         facts: [`${target.url} failed ${failures} checks in a row, about 5 minutes apart.`, `Last: ${result.detail}.`],
@@ -74,28 +80,6 @@ export function next(target, state, result, now) {
     };
   }
   return { state: { failures, downSince: s.downSince }, card: null };
-}
-
-/** The Teams message for a card: the same Adaptive Card shape the platform's mail Worker posts (AD-89 Q4). */
-export function cardMessage(card, at) {
-  return {
-    type: 'message',
-    attachments: [
-      {
-        contentType: 'application/vnd.microsoft.card.adaptive',
-        content: {
-          $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
-          type: 'AdaptiveCard',
-          version: '1.4',
-          body: [
-            { type: 'TextBlock', text: card.title, weight: 'Bolder', size: 'Medium', wrap: true, color: card.severity },
-            { type: 'TextBlock', text: `Uptime check · ${at} (UTC)`, isSubtle: true, wrap: true },
-            ...card.facts.map((text) => ({ type: 'TextBlock', text, wrap: true, spacing: 'Small' })),
-          ],
-        },
-      },
-    ],
-  };
 }
 
 /** Fetches one target: up when it answers 2xx or 3xx within 15 seconds. */
@@ -134,18 +118,47 @@ export async function probe(target, fetchImpl = fetch) {
   }
 }
 
-async function post(card, at, webhook, fetchImpl, log) {
-  if (!webhook) {
-    log(`::warning::TEAMS_ALERTS_WEBHOOK_URL isn't set, so this card wasn't posted: ${card.title}`);
-    return;
-  }
-  const res = await fetchImpl(webhook, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(cardMessage(card, at)),
+/**
+ * A GitHub Actions OIDC token for cmh-ops, from the runner's token service (ACTIONS_ID_TOKEN_REQUEST_URL and _TOKEN,
+ * which GitHub sets for a job with `id-token: write`), or null outside GitHub Actions. GitHub docs, "OpenID Connect",
+ * read 30 Nov 2026.
+ */
+export async function oidcToken(env, fetchImpl = fetch) {
+  const url = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const bearer = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!url || !bearer) return null;
+  const u = new URL(url);
+  u.searchParams.set('audience', AUDIENCE);
+  const res = await fetchImpl(u, {
+    headers: { authorization: `bearer ${bearer}` },
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  if (!res.ok) throw new Error(`the Teams flow answered ${res.status} for "${card.title}"`);
+  if (!res.ok) throw new Error(`GitHub gave no OIDC token (${res.status})`);
+  const { value } = await res.json();
+  if (typeof value !== 'string' || !value) throw new Error('GitHub gave no OIDC token');
+  return value;
+}
+
+/** Posts a card's fields to cmh-ops; the bot builds and posts the card. Throws when cmh-ops refuses it. */
+async function post(card, ctx) {
+  const { opsUrl, env, fetchImpl, log, now } = ctx;
+  const token = opsUrl ? await oidcToken(env, fetchImpl) : null;
+  if (!opsUrl || !token) {
+    log(
+      `::warning::No CMH_OPS_URL or OIDC token (run outside GitHub Actions?), so this card wasn't posted: ${card.title}`,
+    );
+    return;
+  }
+  const res = await fetchImpl(opsUrl, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      kind: card.kind,
+      alert: { title: card.title, severity: card.severity, at: now().toISOString(), facts: card.facts },
+    }),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (res.status !== 204) throw new Error(`cmh-ops answered ${res.status} for "${card.title}"`);
   log(`posted: ${card.title}`);
 }
 
@@ -161,13 +174,13 @@ export async function main(
   const stateFile = arg('--state', 'state/state.json');
   const targets = parseTargets(readFileSync(arg('--targets', 'targets.json'), 'utf8'));
   const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {};
-  const at = now().toISOString().slice(0, 16).replace('T', ' ');
-  const webhook = env.TEAMS_ALERTS_WEBHOOK_URL || '';
+  const ctx = { opsUrl: env.CMH_OPS_URL || '', env, fetchImpl, log, now };
 
   if (argv.includes('--monthly')) {
     const down = targets.filter((t) => state[t.url]?.downSince);
     await post(
       {
+        kind: 'running',
         title: 'Uptime checks are running',
         severity: down.length ? 'warning' : 'good',
         facts: [
@@ -176,10 +189,7 @@ export async function main(
           'If this card doesn’t come next month, the checks have stopped: see the cmh-uptime README.',
         ],
       },
-      at,
-      webhook,
-      fetchImpl,
-      log,
+      ctx,
     );
     return 0;
   }
@@ -193,7 +203,7 @@ export async function main(
     log(`${result.up ? 'up' : 'DOWN'}  ${target.name} (${target.url}): ${result.detail}`);
     if (step.card) {
       try {
-        await post(step.card, at, webhook, fetchImpl, log);
+        await post(step.card, ctx);
       } catch (e) {
         log(`::error::${e.message}`);
         failed = true;

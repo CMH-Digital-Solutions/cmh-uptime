@@ -20,6 +20,12 @@ on:
 
 permissions: {}
 
+# Where cards go: the cmh-ops Worker's one public route (cmh-platform workers/ops; AD-101 amendment, 30 Nov 2026), on
+# the production Cloudflare account's workers.dev address [confirm once cmh-ops is deployed with the route]. It accepts
+# only this workflow's GitHub OIDC token, so the address needs no secrecy.
+env:
+  CMH_OPS_URL: https://cmh-ops.calm-queen-0e76.workers.dev/uptime
+
 # One check at a time, so two runs never write the state at once; a queued run waits rather than being dropped.
 concurrency:
   group: uptime
@@ -31,13 +37,9 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '*/5 * * * *' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # The Teams flow's URL is a secret of this environment, which only main may use (README, "Setting it up"), so no
-    # pull request's branch can read it; deployment: false, so a run every 5 minutes records no deployment.
-    environment:
-      name: teams-alerts
-      deployment: false
     permissions:
       contents: read # to check out targets.json and check.mjs
+      id-token: write # to ask GitHub for an OIDC token for cmh-ops, which posts the card through the CMH Ops bot
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,8 +54,6 @@ jobs:
           key: uptime-state-${{ github.run_id }}
           restore-keys: uptime-state-
       - name: Check
-        env:
-          TEAMS_ALERTS_WEBHOOK_URL: ${{ secrets.TEAMS_ALERTS_WEBHOOK_URL }}
         run: node check.mjs --state state/state.json
       # Kept even when the check failed (a card Teams refused), so the next run knows the card is still owed.
       - if: ${{ always() }}
@@ -81,13 +81,9 @@ jobs:
     if: ${{ github.event.schedule == '0 0 1 * *' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # The Teams flow's URL is a secret of this environment, which only main may use (README, "Setting it up"), so no
-    # pull request's branch can read it; deployment: false, so a run every 5 minutes records no deployment.
-    environment:
-      name: teams-alerts
-      deployment: false
     permissions:
       contents: read # to check out targets.json and check.mjs
+      id-token: write # to ask GitHub for an OIDC token for cmh-ops, which posts the card through the CMH Ops bot
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,6 +97,4 @@ jobs:
           key: uptime-state-${{ github.run_id }}
           restore-keys: uptime-state-
       - name: Post the monthly card
-        env:
-          TEAMS_ALERTS_WEBHOOK_URL: ${{ secrets.TEAMS_ALERTS_WEBHOOK_URL }}
         run: node check.mjs --monthly --state state/state.json

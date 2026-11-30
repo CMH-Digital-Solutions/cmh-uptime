@@ -1,11 +1,12 @@
-// check.mjs's rules: when a card goes, what it says, and that a card Teams refused is tried again. Fakes stand in for
-// the network; the state file is real, in a temporary folder.
+// check.mjs's rules: when a card goes, what it says, how it reaches the CMH Ops bot (cmh-ops' /uptime, with a GitHub
+// OIDC token), and that a card cmh-ops refused is tried again. Fakes stand in for the network; the state file is real,
+// in a temporary folder.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { cardMessage, main, next, parseTargets, probe } from '../check.mjs';
+import { AUDIENCE, main, next, oidcToken, parseTargets, probe } from '../check.mjs';
 
 const SITE = { name: 'CMH website', url: 'https://cmhdigital.com.au/' };
 const DOWN = { up: false, detail: 'HTTP 503' };
@@ -55,6 +56,7 @@ test('one failure is quiet; the second in a row posts a down card; later failure
   assert.deepEqual(one, { state: { failures: 1, downSince: null }, card: null });
   const two = next(SITE, one.state, DOWN, 't2');
   assert.deepEqual(two.state, { failures: 2, downSince: 't2' });
+  assert.equal(two.card.kind, 'down');
   assert.equal(two.card.title, 'Down: CMH website');
   assert.equal(two.card.severity, 'attention');
   assert.match(two.card.facts.join(' '), /failed 2 checks in a row[\s\S]*Last: HTTP 503/);
@@ -65,6 +67,7 @@ test('one failure is quiet; the second in a row posts a down card; later failure
 test('a success after an alert posts a recovery card; a success after a blip posts nothing', () => {
   const back = next(SITE, { failures: 4, downSince: '2026-11-30T05:00:00.000Z' }, UP, 't');
   assert.deepEqual(back.state, { failures: 0, downSince: null });
+  assert.equal(back.card.kind, 'up');
   assert.equal(back.card.title, 'Back up: CMH website');
   assert.equal(back.card.severity, 'good');
   assert.match(back.card.facts.join(' '), /down from 2026-11-30T05:00:00.000Z/);
@@ -74,12 +77,26 @@ test('a success after an alert posts a recovery card; a success after a blip pos
   });
 });
 
-test('cardMessage is the Adaptive Card message the Teams flow takes', () => {
-  const msg = cardMessage({ title: 'Down: x', severity: 'attention', facts: ['a', 'b'] }, '2026-11-30 05:00');
-  assert.equal(msg.attachments[0].contentType, 'application/vnd.microsoft.card.adaptive');
-  assert.deepEqual(
-    msg.attachments[0].content.body.map((b) => b.text),
-    ['Down: x', 'Uptime check · 2026-11-30 05:00 (UTC)', 'a', 'b'],
+test('oidcToken asks GitHub for a token for cmh-ops, and is null outside GitHub Actions', async () => {
+  const asked = [];
+  const fetchImpl = async (url, init) => {
+    asked.push([String(url), init.headers.authorization]);
+    return Response.json({ value: 'oidc-token' });
+  };
+  const env = {
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.example/req?api-version=2',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'rt',
+  };
+  assert.equal(await oidcToken(env, fetchImpl), 'oidc-token');
+  assert.deepEqual(asked, [[`https://token.example/req?api-version=2&audience=${AUDIENCE}`, 'bearer rt']]);
+  assert.equal(await oidcToken({}, fetchImpl), null);
+  await assert.rejects(
+    oidcToken(env, async () => new Response(null, { status: 403 })),
+    /no OIDC token \(403\)/,
+  );
+  await assert.rejects(
+    oidcToken(env, async () => Response.json({})),
+    /no OIDC token/,
   );
 });
 
@@ -102,8 +119,11 @@ test('probe: up on 2xx or 3xx, down on 4xx, 5xx, a timeout or a network error, w
   });
 });
 
-/** main() in a temporary folder, with the site answering `status` and the Teams flow answering `teams`. */
-async function run(argv, { status = 200, teams = 202, state, webhook = 'https://flow.example/hook' } = {}) {
+const OPS = 'https://cmh-ops.example/uptime';
+const TOKENS = { ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.example/req', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'rt' };
+
+/** main() in a temporary folder: the site answers `status`, cmh-ops answers `ops`; `env` is what the job sets. */
+async function run(argv, { status = 200, ops = 204, state, env = { CMH_OPS_URL: OPS, ...TOKENS } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'cmh-uptime-test-'));
   const posts = [];
   const lines = [];
@@ -111,13 +131,16 @@ async function run(argv, { status = 200, teams = 202, state, webhook = 'https://
     writeFileSync(join(dir, 'targets.json'), JSON.stringify([SITE]));
     if (state) writeFileSync(join(dir, 'state.json'), JSON.stringify(state));
     const code = await main([...argv, '--state', join(dir, 'state.json'), '--targets', join(dir, 'targets.json')], {
-      env: { TEAMS_ALERTS_WEBHOOK_URL: webhook },
+      env,
       now: () => new Date('2026-11-30T05:00:00Z'),
       log: (l) => lines.push(l),
       fetchImpl: async (url, init) => {
         if (url === SITE.url) return new Response(null, { status });
+        if (String(url).startsWith('https://token.example/')) return Response.json({ value: 'oidc-token' });
+        assert.equal(url, OPS);
+        assert.equal(init.headers.authorization, 'Bearer oidc-token');
         posts.push(JSON.parse(init.body));
-        return new Response(null, { status: teams });
+        return new Response(null, { status: ops });
       },
     });
     const file = join(dir, 'state.json');
@@ -133,37 +156,50 @@ test('main posts the down card on the second failure and keeps state for the nex
   assert.equal(first.posts.length, 0);
   const second = await run([], { status: 503, state: first.state });
   assert.equal(second.posts.length, 1);
-  assert.equal(second.posts[0].attachments[0].content.body[0].text, 'Down: CMH website');
+  assert.deepEqual(second.posts[0], {
+    kind: 'down',
+    alert: {
+      title: 'Down: CMH website',
+      severity: 'attention',
+      at: '2026-11-30T05:00:00.000Z',
+      facts: ['https://cmhdigital.com.au/ failed 2 checks in a row, about 5 minutes apart.', 'Last: HTTP 503.'],
+    },
+  });
   assert.equal(second.state[SITE.url].downSince, '2026-11-30T05:00:00.000Z');
 });
 
-test('a card the Teams flow refuses fails the run and is owed: the next run tries again', async () => {
-  const refused = await run([], { status: 503, teams: 404, state: { [SITE.url]: { failures: 1, downSince: null } } });
+test('a card cmh-ops refuses fails the run and is owed: the next run tries again', async () => {
+  const refused = await run([], { status: 503, ops: 502, state: { [SITE.url]: { failures: 1, downSince: null } } });
   assert.equal(refused.code, 1, 'GitHub then emails the workflow’s owner');
-  assert.match(refused.lines.join('\n'), /::error::the Teams flow answered 404/);
+  assert.match(refused.lines.join('\n'), /::error::cmh-ops answered 502/);
   assert.deepEqual(refused.state[SITE.url], { failures: 2, downSince: null });
   const retried = await run([], { status: 503, state: refused.state });
   assert.equal(retried.posts.length, 1);
 
-  const recoveryRefused = await run([], { teams: 500, state: { [SITE.url]: { failures: 3, downSince: 't0' } } });
+  const recoveryRefused = await run([], { ops: 401, state: { [SITE.url]: { failures: 3, downSince: 't0' } } });
   assert.deepEqual(recoveryRefused.state[SITE.url], { failures: 0, downSince: 't0' });
   assert.equal((await run([], { state: recoveryRefused.state })).posts.length, 1, 'the recovery card goes next time');
 });
 
-test('without the Teams secret the run still checks, and says the card wasn’t posted', async () => {
-  const r = await run([], { status: 503, webhook: '', state: { [SITE.url]: { failures: 1, downSince: null } } });
-  assert.equal(r.code, 0);
-  assert.match(r.lines.join('\n'), /::warning::TEAMS_ALERTS_WEBHOOK_URL isn't set/);
+test('outside GitHub Actions (no OIDC token) or with no CMH_OPS_URL, the run still checks and says no card went', async () => {
+  for (const env of [{ CMH_OPS_URL: OPS }, TOKENS]) {
+    const r = await run([], { status: 503, env, state: { [SITE.url]: { failures: 1, downSince: null } } });
+    assert.equal(r.code, 0);
+    assert.equal(r.posts.length, 0);
+    assert.match(r.lines.join('\n'), /::warning::No CMH_OPS_URL or OIDC token/);
+  }
 });
 
 test('the monthly card says what is watched and what is down', async () => {
   const ok = await run(['--monthly']);
   assert.equal(ok.posts.length, 1);
-  const facts = ok.posts[0].attachments[0].content.body.map((b) => b.text);
-  assert.equal(facts[0], 'Uptime checks are running');
-  assert.match(facts.join(' '), /Watching 1 address every 5 minutes: CMH website[\s\S]*All are up/);
+  assert.equal(ok.posts[0].kind, 'running');
+  assert.equal(ok.posts[0].alert.title, 'Uptime checks are running');
+  assert.equal(ok.posts[0].alert.severity, 'good');
+  assert.match(ok.posts[0].alert.facts.join(' '), /Watching 1 address every 5 minutes: CMH website[\s\S]*All are up/);
   const down = await run(['--monthly'], { state: { [SITE.url]: { failures: 5, downSince: 't' } } });
-  assert.match(down.posts[0].attachments[0].content.body.map((b) => b.text).join(' '), /Down now: CMH website/);
+  assert.equal(down.posts[0].alert.severity, 'warning');
+  assert.match(down.posts[0].alert.facts.join(' '), /Down now: CMH website/);
 });
 
 test('run as a program: an empty list checks nothing and passes; a broken list fails and says why', async () => {
@@ -173,7 +209,7 @@ test('run as a program: an empty list checks nothing and passes; a broken list f
     const script = join(import.meta.dirname, '..', 'check.mjs');
     writeFileSync(join(dir, 'empty.json'), '[]');
     writeFileSync(join(dir, 'broken.json'), '[{"name":"x","url":"http://plain.example"}]');
-    const env = { ...process.env, TEAMS_ALERTS_WEBHOOK_URL: '' };
+    const env = { ...process.env, CMH_OPS_URL: '' };
     const ok = spawnSync(
       process.execPath,
       [script, '--targets', join(dir, 'empty.json'), '--state', join(dir, 's', 'state.json')],

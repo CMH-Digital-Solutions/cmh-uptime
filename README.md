@@ -2,8 +2,8 @@
 
 CMH Digital Solutions' uptime check (AD-87 amendment, 30 November 2026). A scheduled GitHub Actions workflow fetches
 each address in `targets.json` every 5 minutes, from GitHub's runners and so from outside Cloudflare. When an address
-fails two checks in a row, it posts a card to the CMH Business > Alerts channel in Teams. When it answers again, it
-posts a second card. The repository is public because GitHub-hosted runners are free in public repositories, so the
+fails two checks in a row, the CMH Ops bot posts a card to the CMH Business > Alerts channel in Teams. When it answers
+again, it posts a second card. The repository is public because GitHub-hosted runners are free in public repositories, so the
 checks cost none of CMH's Actions minutes.
 
 ## What is watched
@@ -30,21 +30,24 @@ answer must have exactly that status and, when `contains` is given, that text on
 
 ## Setting it up
 
-The cards go to the same Teams flow as the platform's alerts (AD-89 Q4). Its URL is a bearer secret: anyone with it
-can post to the channel. It lives in this repository's environment `teams-alerts` (Settings > Environments), which
-only the `main` branch may use, so no pull request's branch can read it. Add it there as the environment secret
-`TEAMS_ALERTS_WEBHOOK_URL`. Until it is set, the checks run and log, and each run that would have posted a card shows
-a warning instead. The jobs use the environment with `deployment: false`, so the runs record no deployments.
+Cards go through the CMH Ops bot (cmh-platform's `workers/ops`; AD-101 as amended 30 November 2026). The workflow
+asks GitHub for an OIDC token for the audience `cmh-ops` and posts each card's fields to the `cmh-ops` Worker's one
+public route, `POST /uptime` (`CMH_OPS_URL` in the workflow). That route accepts only a token GitHub signed for this
+repository's `uptime.yml` running on `main`, so no secret is stored anywhere, here or in Cloudflare. The bot posts
+down and recovery cards to CMH Business > Alerts, and the monthly card to Operations.
+
+Nothing to set up here. `cmh-ops` must be deployed with the route (cmh-platform `workers/ops/README.md`). Until it is,
+or when run outside GitHub Actions, the checks run and log, and each card that would have gone shows a warning.
 
 ## The cards
 
 - **Down: <name>** (red): the address failed two checks in a row, about 5 minutes apart. The card gives its last answer.
 - **Back up: <name>** (green): it answers again, and the card says since when it was down (UTC).
-- **Uptime checks are running** (on the 1st of each month, about 11 am Sydney time): what is watched and whether
+- **Uptime checks are running** (in Operations, on the 1st of each month, about 11 am Sydney time): what is watched and whether
   anything is down now.
 
-If the Teams flow refuses a card, the run fails, GitHub emails whoever last changed the schedule, and the next run
-tries the card again.
+If `cmh-ops` refuses a card, the run fails, GitHub emails whoever last changed the schedule, and the next run tries
+the card again.
 
 ## If the monthly card doesn't come
 
