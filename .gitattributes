@@ -1,0 +1,2 @@
+# LF on every checkout, Windows included: Oxfmt wants LF, and the shared scan requires this line (.github PR #70).
+* text=auto eol=lf
