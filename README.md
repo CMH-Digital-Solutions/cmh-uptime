@@ -63,5 +63,7 @@ disabled, choose Enable workflow, then run it once with Run workflow.
 
 ## Working on it
 
-`check.mjs` holds the check and `test/check.test.mjs` its tests (`pnpm test`, Node 26). Pull requests run CMH's
-shared CI, as every CMH repository does.
+`check.mjs` holds the check and `test/check.test.mjs` its tests (`pnpm test`, Node 26). Pull requests run
+`.github/workflows/ci.yml`: the checks CMH's shared CI runs on a repository like this one, at the versions it pinned
+on 29 November 2026. They are copied rather than called because a public repository can't call a workflow in CMH's
+private `.github` repository (AD-79). When the shared checks change, change them here too.
