@@ -31,6 +31,11 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '*/5 * * * *' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # The Teams flow's URL is a secret of this environment, which only main may use (README, "Setting it up"), so no
+    # pull request's branch can read it; deployment: false, so a run every 5 minutes records no deployment.
+    environment:
+      name: teams-alerts
+      deployment: false
     permissions:
       contents: read # to check out targets.json and check.mjs
     steps:
@@ -76,6 +81,11 @@ jobs:
     if: ${{ github.event.schedule == '0 0 1 * *' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # The Teams flow's URL is a secret of this environment, which only main may use (README, "Setting it up"), so no
+    # pull request's branch can read it; deployment: false, so a run every 5 minutes records no deployment.
+    environment:
+      name: teams-alerts
+      deployment: false
     permissions:
       contents: read # to check out targets.json and check.mjs
     steps:

@@ -30,10 +30,11 @@ answer must have exactly that status and, when `contains` is given, that text on
 
 ## Setting it up
 
-The cards go to the same Teams flow as the platform's alerts (AD-89 Q4). Add its URL as this repository's Actions
-secret `TEAMS_ALERTS_WEBHOOK_URL` (Settings > Secrets and variables > Actions). The URL is a bearer secret: anyone
-with it can post to the channel. Until it is set, the checks run and log, and each run that would have posted a card
-shows a warning instead.
+The cards go to the same Teams flow as the platform's alerts (AD-89 Q4). Its URL is a bearer secret: anyone with it
+can post to the channel. It lives in this repository's environment `teams-alerts` (Settings > Environments), which
+only the `main` branch may use, so no pull request's branch can read it. Add it there as the environment secret
+`TEAMS_ALERTS_WEBHOOK_URL`. Until it is set, the checks run and log, and each run that would have posted a card shows
+a warning instead. The jobs use the environment with `deployment: false`, so the runs record no deployments.
 
 ## The cards
 
