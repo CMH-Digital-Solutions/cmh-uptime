@@ -27,11 +27,12 @@ concurrency:
 
 jobs:
   check:
+    name: Check the addresses
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '*/5 * * * *' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: read
+      contents: read # to check out targets.json and check.mjs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,11 +58,12 @@ jobs:
           key: uptime-state-${{ github.run_id }}
 
   keep-on:
+    name: Keep the schedule on
     if: ${{ github.event.schedule == '17 3 * * 1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
-      actions: write
+      actions: write # to re-enable this workflow (PUT .../actions/workflows/uptime.yml/enable), nothing else
     steps:
       - name: Re-enable this workflow
         env:
@@ -70,11 +72,12 @@ jobs:
         run: gh api --method PUT "repos/${REPO}/actions/workflows/uptime.yml/enable"
 
   monthly:
+    name: Monthly card
     if: ${{ github.event.schedule == '0 0 1 * *' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: read
+      contents: read # to check out targets.json and check.mjs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
