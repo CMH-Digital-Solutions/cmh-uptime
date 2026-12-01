@@ -70,7 +70,14 @@ disabled, choose Enable workflow, then run it with Run workflow and `monthly` to
 
 ## Working on it
 
-`check.mjs` holds the check and `test/check.test.mjs` its tests (`pnpm test`, Node 26). Pull requests run
-`.github/workflows/ci.yml`: the checks CMH's shared CI runs on a repository like this one, at the versions it pinned
-on 29 November 2026. They are copied rather than called because a public repository can't call a workflow in CMH's
-private `.github` repository (AD-79). When the shared checks change, change them here too.
+`check.mjs` holds the check and `test/check.test.mjs` its tests (`pnpm test`, Node 26). The checks are in
+`.github/check.sh`: the scanners CMH's shared CI runs on a repository like this one (actionlint, zizmor, Semgrep,
+OSV-Scanner with the licence allowlist, gitleaks, no file over 1 MiB), then install, the tests and Oxfmt, at the
+versions the shared checks pinned on 29 November 2026. They are a copy rather than the shared ones because a public
+repository can't call a workflow in CMH's private `.github` repository (AD-79). When the shared checks change, change
+them here too.
+
+Pull requests run it through `.github/workflows/ci.yml`, with each scanner from the image pinned there. Before you
+push, `/cmh-suite:local-ci` (cmh-suite 1.16.0 or later) runs the same script with the scanners on your machine, and
+the install, tests and Oxfmt again on Linux. It gives the script no GitHub token, so zizmor's online audits run only
+in CI. By hand: `bash .github/check.sh scan`, then `bash .github/check.sh node` with no `GH_TOKEN` set.
