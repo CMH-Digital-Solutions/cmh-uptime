@@ -1,0 +1,100 @@
+# CMH's uptime check (AD-87 amendment, 30 Nov 2026): check.mjs, from GitHub's runners and so from outside Cloudflare.
+# GitHub-hosted runners are free in a public repository, so this costs CMH none of its Actions minutes.
+#
+#   every 5 minutes   check each address in targets.json; two failures in a row post a card, a recovery posts again
+#   Mondays           re-enable this workflow: GitHub switches off a public repository's schedules after 60 days with
+#                     no repository activity, which it doesn't define, so the job keeps them on (Cody, 30 Nov 2026)
+#   the 1st           post "Uptime checks are running": a month with no card means the checks have stopped
+#
+# The schedule is the shortest GitHub allows, and GitHub may delay or drop scheduled runs under heavy load (GitHub
+# docs, "Events that trigger workflows", schedule, read 30 Nov 2026). Times are UTC: the monthly card comes at 11 am
+# Sydney time (10 am in winter).
+name: Uptime
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+    - cron: '17 3 * * 1'
+    - cron: '0 0 1 * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# Where cards go: the cmh-ops Worker's one public route (cmh-platform workers/ops; AD-101 amendment, 30 Nov 2026), on
+# the production Cloudflare account's workers.dev address [confirm once cmh-ops is deployed with the route]. It accepts
+# only this workflow's GitHub OIDC token, so the address needs no secrecy.
+env:
+  CMH_OPS_URL: https://cmh-ops.calm-queen-0e76.workers.dev/uptime
+
+# One check at a time, so two runs never write the state at once; a queued run waits rather than being dropped.
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check the addresses
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '*/5 * * * *' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # to check out targets.json and check.mjs
+      id-token: write # to ask GitHub for an OIDC token for cmh-ops, which posts the card through the CMH Ops bot
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: package.json
+      # The state from the last run: the newest cache whose key starts uptime-state-.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: state
+          key: uptime-state-${{ github.run_id }}
+          restore-keys: uptime-state-
+      - name: Check
+        run: node check.mjs --state state/state.json
+      # Kept even when the check failed (a card Teams refused), so the next run knows the card is still owed.
+      - if: ${{ always() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: state
+          key: uptime-state-${{ github.run_id }}
+
+  keep-on:
+    name: Keep the schedule on
+    if: ${{ github.event.schedule == '17 3 * * 1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write # to re-enable this workflow (PUT .../actions/workflows/uptime.yml/enable), nothing else
+    steps:
+      - name: Re-enable this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh api --method PUT "repos/${REPO}/actions/workflows/uptime.yml/enable"
+
+  monthly:
+    name: Monthly card
+    if: ${{ github.event.schedule == '0 0 1 * *' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # to check out targets.json and check.mjs
+      id-token: write # to ask GitHub for an OIDC token for cmh-ops, which posts the card through the CMH Ops bot
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: package.json
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: state
+          key: uptime-state-${{ github.run_id }}
+          restore-keys: uptime-state-
+      - name: Post the monthly card
+        run: node check.mjs --monthly --state state/state.json
