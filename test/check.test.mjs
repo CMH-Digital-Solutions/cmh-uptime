@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AUDIENCE, main, next, oidcToken, parseTargets, probe } from '../check.mjs';
+import { AUDIENCE, MAIN_CHECK, main, mainCheck, next, oidcToken, parseTargets, probe } from '../check.mjs';
 
 const SITE = { name: 'CMH website', url: 'https://cmhdigital.com.au/' };
 const DOWN = { up: false, detail: 'HTTP 503' };
@@ -122,8 +122,24 @@ test('probe: up on 2xx or 3xx, down on 4xx, 5xx, a timeout or a network error, w
 const OPS = 'https://cmh-ops.example/uptime';
 const TOKENS = { ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.example/req', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'rt' };
 
-/** main() in a temporary folder: the site answers `status`, cmh-ops answers `ops`; `env` is what the job sets. */
-async function run(argv, { status = 200, ops = 204, state, env = { CMH_OPS_URL: OPS, ...TOKENS } } = {}) {
+const NOW = '2026-11-30T05:00:00Z';
+/** cmh-ops' GET /uptime/status: the main check last finished `minutesAgo` minutes before NOW. */
+const ran = (minutesAgo, over = {}) =>
+  Response.json({
+    lastRun: new Date(Date.parse(NOW) - minutesAgo * 60_000).toISOString(),
+    checked: 1,
+    down: 0,
+    ...over,
+  });
+
+/**
+ * main() in a temporary folder: the site answers `status`, cmh-ops answers `ops` to a card and `mainStatus()` to
+ * GET /uptime/status (by default the main check is running); `env` is what the job sets.
+ */
+async function run(
+  argv,
+  { status = 200, ops = 204, state, env = { CMH_OPS_URL: OPS, ...TOKENS }, mainStatus = () => ran(1) } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), 'cmh-uptime-test-'));
   const posts = [];
   const lines = [];
@@ -132,11 +148,15 @@ async function run(argv, { status = 200, ops = 204, state, env = { CMH_OPS_URL: 
     if (state) writeFileSync(join(dir, 'state.json'), JSON.stringify(state));
     const code = await main([...argv, '--state', join(dir, 'state.json'), '--targets', join(dir, 'targets.json')], {
       env,
-      now: () => new Date('2026-11-30T05:00:00Z'),
+      now: () => new Date(NOW),
       log: (l) => lines.push(l),
       fetchImpl: async (url, init) => {
         if (url === SITE.url) return new Response(null, { status });
         if (String(url).startsWith('https://token.example/')) return Response.json({ value: 'oidc-token' });
+        if (url === `${OPS}/status`) {
+          assert.equal(init.headers.authorization, 'Bearer oidc-token');
+          return mainStatus();
+        }
         assert.equal(url, OPS);
         assert.equal(init.headers.authorization, 'Bearer oidc-token');
         posts.push(JSON.parse(init.body));
@@ -150,11 +170,70 @@ async function run(argv, { status = 200, ops = 204, state, env = { CMH_OPS_URL: 
   }
 }
 
-test('main posts the down card on the second failure and keeps state for the next run', async () => {
+test('while the main check runs, a site down here posts nothing, and stays owed in case the main check stops', async () => {
   const first = await run([], { status: 503 });
-  assert.equal(first.code, 0);
-  assert.equal(first.posts.length, 0);
   const second = await run([], { status: 503, state: first.state });
+  assert.equal(second.posts.length, 0);
+  assert.deepEqual(second.state[SITE.url], { failures: 2, downSince: null });
+  assert.match(second.lines.join('\n'), /not posted: the every-minute check is running/);
+  assert.deepEqual(second.state[MAIN_CHECK.url], { failures: 0, downSince: null });
+
+  // The main check stops: its card, and the site's owed card, in the same run.
+  const stopped = await run([], { status: 503, state: second.state, mainStatus: () => ran(12) });
+  assert.deepEqual(
+    stopped.posts.map((p) => p.alert.title),
+    ['Down: Cloudflare uptime check', 'Down: CMH website'],
+  );
+  assert.deepEqual(stopped.posts[0].alert.facts, [
+    'The every-minute check in cmh-ops failed 1 check in a row, about 5 minutes apart.',
+    'Last: it last finished a run 12 minutes ago, at 2026-11-30T04:48:00.000Z (UTC).',
+    'Until it runs again, this backup posts cards for CMH’s own addresses, every 5 minutes at best. Client sites aren’t checked.',
+  ]);
+  // It runs again, and the site is back: both recovery cards (this backup posted both down cards).
+  const back = await run([], { state: stopped.state });
+  assert.deepEqual(
+    back.posts.map((p) => p.alert.title),
+    ['Back up: Cloudflare uptime check', 'Back up: CMH website'],
+  );
+});
+
+test('mainCheck: running under 5 minutes ago is up; stale, never run, refused or unreachable is down', async () => {
+  const ctx = (answer) => ({
+    opsUrl: OPS,
+    env: TOKENS,
+    now: () => new Date(NOW),
+    fetchImpl: async (url) =>
+      String(url).startsWith('https://token.example/') ? Response.json({ value: 'oidc-token' }) : answer(),
+  });
+  assert.deepEqual(await mainCheck(ctx(() => ran(1))), {
+    up: true,
+    detail: 'last ran 1 minute ago',
+    status: { lastRun: '2026-11-30T04:59:00.000Z', checked: 1, down: 0 },
+  });
+  assert.equal((await mainCheck(ctx(() => ran(4)))).detail, 'last ran 4 minutes ago');
+  assert.equal((await mainCheck(ctx(() => ran(5)))).up, false);
+  assert.equal((await mainCheck(ctx(() => Response.json({ lastRun: null })))).detail, 'it has never finished a run');
+  assert.deepEqual(await mainCheck(ctx(() => new Response(null, { status: 401 }))), {
+    up: false,
+    detail: 'cmh-ops answered HTTP 401',
+  });
+  assert.match(
+    (await mainCheck(ctx(() => Promise.reject(new TypeError('fetch failed'))))).detail,
+    /cmh-ops didn't answer \(TypeError: fetch failed\)/,
+  );
+  assert.equal(await mainCheck({ ...ctx(() => ran(1)), opsUrl: '' }), null, 'outside GitHub Actions: not asked');
+  assert.equal(await mainCheck({ ...ctx(() => ran(1)), env: {} }), null);
+});
+
+test('main posts the down card on the second failure while the main check has stopped, and keeps state', async () => {
+  const stopped = () => ran(30);
+  const first = await run([], { status: 503, mainStatus: stopped });
+  assert.equal(first.code, 0);
+  assert.deepEqual(
+    first.posts.map((p) => p.alert.title),
+    ['Down: Cloudflare uptime check'],
+  );
+  const second = await run([], { status: 503, state: first.state, mainStatus: stopped });
   assert.equal(second.posts.length, 1);
   assert.deepEqual(second.posts[0], {
     kind: 'down',
@@ -169,11 +248,17 @@ test('main posts the down card on the second failure and keeps state for the nex
 });
 
 test('a card cmh-ops refuses fails the run and is owed: the next run tries again', async () => {
-  const refused = await run([], { status: 503, ops: 502, state: { [SITE.url]: { failures: 1, downSince: null } } });
+  const quiet = { failures: 2, downSince: '2026-11-30T04:30:00.000Z' };
+  const refused = await run([], {
+    status: 503,
+    ops: 502,
+    state: { [SITE.url]: { failures: 1, downSince: null }, [MAIN_CHECK.url]: quiet },
+    mainStatus: () => ran(30),
+  });
   assert.equal(refused.code, 1, 'GitHub then emails the workflow’s owner');
   assert.match(refused.lines.join('\n'), /::error::cmh-ops answered 502/);
   assert.deepEqual(refused.state[SITE.url], { failures: 2, downSince: null });
-  const retried = await run([], { status: 503, state: refused.state });
+  const retried = await run([], { status: 503, state: refused.state, mainStatus: () => ran(30) });
   assert.equal(retried.posts.length, 1);
 
   const recoveryRefused = await run([], { ops: 401, state: { [SITE.url]: { failures: 3, downSince: 't0' } } });
@@ -190,16 +275,28 @@ test('outside GitHub Actions (no OIDC token) or with no CMH_OPS_URL, the run sti
   }
 });
 
-test('the monthly card says what is watched and what is down', async () => {
+test('the monthly card says whether the main check runs, what is watched and what is down', async () => {
   const ok = await run(['--monthly']);
   assert.equal(ok.posts.length, 1);
   assert.equal(ok.posts[0].kind, 'running');
   assert.equal(ok.posts[0].alert.title, 'Uptime checks are running');
   assert.equal(ok.posts[0].alert.severity, 'good');
-  assert.match(ok.posts[0].alert.facts.join(' '), /Watching 1 address every 5 minutes: CMH website[\s\S]*All are up/);
+  assert.deepEqual(ok.posts[0].alert.facts.slice(0, 3), [
+    'The every-minute check on Cloudflare is running: it last ran 1 minute ago, checking 1 address, 0 down now.',
+    'This backup, from GitHub, checks 1 address every 5 minutes at best: CMH website.',
+    'All are up, seen from GitHub.',
+  ]);
+  const many = await run(['--monthly'], { mainStatus: () => ran(0, { checked: 12, down: 1 }) });
+  assert.match(many.posts[0].alert.facts[0], /it last ran 0 minutes ago, checking 12 addresses, 1 down now/);
   const down = await run(['--monthly'], { state: { [SITE.url]: { failures: 5, downSince: 't' } } });
   assert.equal(down.posts[0].alert.severity, 'warning');
-  assert.match(down.posts[0].alert.facts.join(' '), /Down now: CMH website/);
+  assert.match(down.posts[0].alert.facts.join(' '), /Down now, seen from GitHub: CMH website/);
+  const stopped = await run(['--monthly'], { mainStatus: () => new Response(null, { status: 401 }) });
+  assert.equal(stopped.posts[0].alert.severity, 'warning');
+  assert.equal(
+    stopped.posts[0].alert.facts[0],
+    'The every-minute check on Cloudflare is NOT running: cmh-ops answered HTTP 401. See the cmh-ops README.',
+  );
 });
 
 test('run as a program: an empty list checks nothing and passes; a broken list fails and says why', async () => {
