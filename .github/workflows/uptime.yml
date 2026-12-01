@@ -1,7 +1,9 @@
-# CMH's uptime check (AD-87 amendment, 30 Nov 2026): check.mjs, from GitHub's runners and so from outside Cloudflare.
-# GitHub-hosted runners are free in a public repository, so this costs CMH none of its Actions minutes.
+# CMH's backup uptime check (AD-87 amendments, 30 Nov and 1 Dec 2026): check.mjs, from GitHub's runners and so from
+# outside Cloudflare. The main check runs every minute in the cmh-ops Worker (cmh-platform workers/ops); this one
+# watches it. GitHub-hosted runners are free in a public repository, so this costs CMH none of its Actions minutes.
 #
-#   every 5 minutes   check each address in targets.json; two failures in a row post a card, a recovery posts again
+#   every 5 minutes   read cmh-ops' GET /uptime/status: a card when the main check has stopped, another when it runs
+#                     again; check each address in targets.json, posting its cards only while the main check has stopped
 #   Mondays           re-enable this workflow: GitHub switches off a public repository's schedules after 60 days with
 #                     no repository activity, which it doesn't define, so the job keeps them on (Cody, 30 Nov 2026)
 #   the 1st           post "Uptime checks are running": a month with no card means the checks have stopped
@@ -10,8 +12,9 @@
 #                     of them (Cody, 1 Dec 2026)
 #
 # The schedule is the shortest GitHub allows, and GitHub may delay or drop scheduled runs under heavy load (GitHub
-# docs, "Events that trigger workflows", schedule, read 30 Nov 2026). Times are UTC: the monthly card comes at 11 am
-# Sydney time (10 am in winter).
+# docs, "Events that trigger workflows", schedule, read 30 Nov 2026). On 1 Dec 2026 it didn't start at all for 3 hours
+# after this workflow was added, which is why the main check moved to Cloudflare. Times are UTC: the monthly card comes
+# at 11 am Sydney time (10 am in winter).
 name: Uptime
 
 on:
@@ -29,9 +32,10 @@ on:
 
 permissions: {}
 
-# Where cards go: the cmh-ops Worker's one public route (cmh-platform workers/ops; AD-101 amendment, 30 Nov 2026), on
-# the production Cloudflare account's workers.dev address (deployed 1 Dec 2026; CMH-ITS-020 CHG-055). It accepts only
-# this workflow's GitHub OIDC token, so the address needs no secrecy.
+# Where cards go: the cmh-ops Worker's POST /uptime (cmh-platform workers/ops; AD-101 amendment, 30 Nov 2026), on the
+# production Cloudflare account's workers.dev address (deployed 1 Dec 2026; CMH-ITS-020 CHG-055); the main check's
+# status is GET /uptime/status beside it. Both accept only this workflow's GitHub OIDC token, so the address needs no
+# secrecy.
 env:
   CMH_OPS_URL: https://cmh-ops.calm-queen-0e76.workers.dev/uptime
 
