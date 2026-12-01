@@ -5,6 +5,9 @@
 #   Mondays           re-enable this workflow: GitHub switches off a public repository's schedules after 60 days with
 #                     no repository activity, which it doesn't define, so the job keeps them on (Cody, 30 Nov 2026)
 #   the 1st           post "Uptime checks are running": a month with no card means the checks have stopped
+#   by hand           Run workflow: "check" (the default) runs the check now; "monthly" posts the monthly card now,
+#                     which proves the whole path to Teams (the OIDC token, cmh-ops and the bot) after a change to any
+#                     of them (Cody, 1 Dec 2026)
 #
 # The schedule is the shortest GitHub allows, and GitHub may delay or drop scheduled runs under heavy load (GitHub
 # docs, "Events that trigger workflows", schedule, read 30 Nov 2026). Times are UTC: the monthly card comes at 11 am
@@ -17,12 +20,18 @@ on:
     - cron: '17 3 * * 1'
     - cron: '0 0 1 * *'
   workflow_dispatch:
+    inputs:
+      run:
+        description: 'check: check the addresses now. monthly: post the monthly card now, to test the path to Teams'
+        type: choice
+        options: [check, monthly]
+        default: check
 
 permissions: {}
 
 # Where cards go: the cmh-ops Worker's one public route (cmh-platform workers/ops; AD-101 amendment, 30 Nov 2026), on
-# the production Cloudflare account's workers.dev address [confirm once cmh-ops is deployed with the route]. It accepts
-# only this workflow's GitHub OIDC token, so the address needs no secrecy.
+# the production Cloudflare account's workers.dev address (deployed 1 Dec 2026; CMH-ITS-020 CHG-055). It accepts only
+# this workflow's GitHub OIDC token, so the address needs no secrecy.
 env:
   CMH_OPS_URL: https://cmh-ops.calm-queen-0e76.workers.dev/uptime
 
@@ -34,7 +43,7 @@ concurrency:
 jobs:
   check:
     name: Check the addresses
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '*/5 * * * *' }}
+    if: ${{ github.event.schedule == '*/5 * * * *' || (github.event_name == 'workflow_dispatch' && inputs.run == 'check') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -78,7 +87,7 @@ jobs:
 
   monthly:
     name: Monthly card
-    if: ${{ github.event.schedule == '0 0 1 * *' }}
+    if: ${{ github.event.schedule == '0 0 1 * *' || (github.event_name == 'workflow_dispatch' && inputs.run == 'monthly') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
