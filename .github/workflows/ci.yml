@@ -1,9 +1,8 @@
 # Pull request checks (Cody, 30 Nov 2026). Every other CMH repository calls the org's shared ci.yml in the .github
 # repository, but GitHub doesn't let a public repository call a reusable workflow from a private one, and this
-# repository is public so that its 5-minute schedule costs no Actions minutes. So it runs the same checks itself, at the
-# versions the shared scan action pinned on 29 Nov 2026 (.github v1.27.0, c992dc2), on a repository like this one
-# (Node, no Python, no database). They don't follow a change to the shared checks by themselves; AD-79 records the
-# exception. Every step runs; the last fails if any did, so one run reports every failure.
+# repository is public so that its 5-minute schedule costs no Actions minutes. So it runs its own copy of the checks,
+# .github/check.sh, which the cmh-suite local-ci command also runs on a partner's machine, so CI and local can't drift
+# (Cody, 1 Dec 2026). AD-79 records the exception.
 #
 # The job's name must stay "ci / gate": the check takes the job's name, and the org ruleset org-standard requires
 # "ci / gate" on every repository's main (elsewhere it comes from the job `ci` calling the shared workflow's `gate`).
@@ -30,14 +29,14 @@ jobs:
     permissions:
       contents: read # to check out the repository, and zizmor's online audits read public actions with this token
     env:
-      # The images and rules the shared scan action (action.yml) and check.sh pin at c992dc2.
+      # The scanners' images for check.sh (CMH_TOOLS=docker), as the shared scan action (action.yml) pins them at
+      # c992dc2. check.sh holds the Semgrep rules commit and the licence allowlist.
       ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
       ZIZMOR_IMAGE: ghcr.io/zizmorcore/zizmor:1.30.0@sha256:1ba0035c343f50e85fde29beb0d78e4db448eaa0c762a11a09805d241424ee03
       SEMGREP_IMAGE: semgrep/semgrep:1.185.0@sha256:67518c174185a2043fdbed16c70631b79209499b3671178e7194379b48295a0d
-      SEMGREP_RULES_COMMIT: a5ad1714f00c9f7fde980cab0ea1d6dc6d414fd2
       OSV_IMAGE: ghcr.io/google/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde
       GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
-      LICENCES: MIT,Apache-2.0,BSD-2-Clause,BSD-3-Clause,ISC,0BSD,BlueOak-1.0.0,CC0-1.0,Unlicense,Python-2.0,PSF-2.0
+      CMH_TOOLS: docker
       DO_NOT_TRACK: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,72 +48,15 @@ jobs:
         with:
           node-version-file: package.json
 
-      - id: install
-        name: Install
-        run: pnpm install --frozen-lockfile
-      - id: test
-        name: Tests
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: pnpm test
-      - id: format
-        name: Oxfmt
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: pnpm run format:check
-
-      - id: actionlint
-        name: actionlint
-        if: ${{ !cancelled() }}
-        run: docker run --rm -v "${PWD}:/src" --workdir /src "${ACTIONLINT_IMAGE}" -color
-      - id: zizmor
-        name: zizmor
-        if: ${{ !cancelled() }}
+      # The scanners read the checkout and run none of its code; only zizmor is given the token (check.sh).
+      - name: Scan
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          docker run --rm -v "${PWD}:/src" --workdir /src -e GH_TOKEN "${ZIZMOR_IMAGE}"
-          --persona=regular --min-severity=low --no-progress .github/workflows
-      - id: semgrep
-        name: Semgrep
+          CMH_EVENT: ${{ github.event_name }}
+          CMH_BASE: ${{ github.event.pull_request.base.sha }}
+          CMH_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/check.sh scan
+      # The repository's own code, with no token in its environment. It runs even when the scan failed.
+      - name: Install, tests and Oxfmt
         if: ${{ !cancelled() }}
-        run: |
-          rules="${RUNNER_TEMP}/semgrep-rules"
-          git init -q "${rules}"
-          git -C "${rules}" fetch -q --depth 1 --filter=blob:none https://github.com/semgrep/semgrep-rules "${SEMGREP_RULES_COMMIT}"
-          git -C "${rules}" sparse-checkout set --no-cone '/javascript/**/*.yaml' '/javascript/**/*.yml' \
-            '/typescript/**/*.yaml' '/typescript/**/*.yml'
-          git -C "${rules}" -c advice.detachedHead=false checkout -q FETCH_HEAD
-          docker run --rm -v "${PWD}:/src" -v "${rules}:/rules:ro" --workdir /src -e SEMGREP_ENABLE_VERSION_CHECK=0 \
-            "${SEMGREP_IMAGE}" semgrep scan --metrics off --error --quiet --severity ERROR --severity WARNING \
-            --config /rules/javascript --config /rules/typescript
-      - id: osv
-        name: OSV-Scanner and licences
-        if: ${{ !cancelled() }}
-        run: docker run --rm -v "${PWD}:/src" --workdir /src "${OSV_IMAGE}" scan source -r --licenses="${LICENCES}" .
-      - id: gitleaks
-        name: gitleaks
-        if: ${{ !cancelled() }}
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        # The commits the pull request adds; with no pull request (a manual run), the working tree.
-        run: |
-          if [ -n "${BASE}" ] && from="$(git merge-base "${BASE}" "${HEAD}")"; then
-            docker run --rm -v "${PWD}:/src" --workdir /src "${GITLEAKS_IMAGE}" git --log-opts="${from}..${HEAD}" --redact --verbose
-          else
-            docker run --rm -v "${PWD}:/src" --workdir /src "${GITLEAKS_IMAGE}" dir . --redact --verbose
-          fi
-      - id: sizes
-        name: No file over 1 MiB
-        if: ${{ !cancelled() }}
-        run: |
-          big="$(git ls-tree -r -l HEAD | awk '$2 == "blob" && $4 > 1048576 { print $4 " bytes  " $5 }')"
-          if [ -n "${big}" ]; then echo "::error::Files over 1 MiB belong in R2 or the library, not in Git:"; echo "${big}"; exit 1; fi
-
-      - name: Result
-        if: ${{ !cancelled() }}
-        env:
-          OUTCOMES: ${{ toJSON(steps) }}
-        run: |
-          failed="$(jq -r 'to_entries | map(select(.value.outcome != "success")) | map(.key + " (" + .value.outcome + ")") | join(", ")' <<< "${OUTCOMES}")"
-          if [ -n "${failed}" ]; then echo "::error::Failed: ${failed}"; exit 1; fi
-          echo "Every check passed."
+        run: bash .github/check.sh node
