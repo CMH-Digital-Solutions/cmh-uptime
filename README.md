@@ -46,6 +46,10 @@ or when run outside GitHub Actions, the checks run and log, and each card that w
 - **Uptime checks are running** (in Operations, on the 1st of each month, about 11 am Sydney time): what is watched and whether
   anything is down now.
 
+To test the path to Teams (the OIDC token, `cmh-ops` and the bot), for example after a change to `cmh-ops`: Actions >
+Uptime > Run workflow, choose `monthly`, and the card comes to Operations within a few minutes. The default, `check`,
+runs the check now; it posts a card only when an address goes down or comes back.
+
 If `cmh-ops` refuses a card, the run fails, GitHub emails whoever last changed the schedule, and the next run tries
 the card again.
 
@@ -54,7 +58,7 @@ the card again.
 GitHub switches off a public repository's scheduled workflows after 60 days without repository activity, and doesn't
 say what counts as activity. Every Monday a job turns the workflow back on through GitHub's API, and the monthly card
 shows the checks are still running. If a month passes with no card, open Actions > Uptime: if it says the workflow is
-disabled, choose Enable workflow, then run it once with Run workflow.
+disabled, choose Enable workflow, then run it with Run workflow and `monthly` to see the card arrive.
 
 ## Limits
 
