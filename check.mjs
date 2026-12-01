@@ -1,7 +1,15 @@
-// CMH's uptime check (AD-87 amendment, 30 Nov 2026): every 5 minutes, from GitHub's runners and so from outside
-// Cloudflare, each address in targets.json is fetched. Two failures in a row post a card to the CMH Business > Alerts
-// channel in Teams; the first success after that posts a recovery card. State between runs (how many failures in a row,
-// and since when an address is down) is a small JSON file the workflow keeps in the Actions cache.
+// CMH's backup uptime check (AD-87 amendments, 30 Nov and 1 Dec 2026). The main check runs every minute in the cmh-ops
+// Worker on Cloudflare (cmh-platform workers/ops). This one runs every 5 minutes at best, from GitHub's runners and so
+// from outside Cloudflare, and watches that one:
+//
+// - It reads cmh-ops' GET /uptime/status. If the main check hasn't finished a run in STALE_MINUTES, it posts "Down:
+//   Cloudflare uptime check" to the CMH Business > Alerts channel in Teams, and "Back up" when it runs again.
+// - It fetches each address in targets.json. While the main check is running it stays quiet about them: the main check
+//   has posted already. While the main check has stopped, two failures in a row post a card, and the first success
+//   after that posts a recovery card.
+//
+// State between runs (how many failures in a row, and since when something is down) is a small JSON file the workflow
+// keeps in the Actions cache.
 //
 //   node check.mjs [--state <file>] [--targets <file>]     check every target (the scheduled run)
 //   node check.mjs --monthly [--state <file>] [...]         post the monthly "checks are running" card
@@ -17,6 +25,10 @@ import { dirname } from 'node:path';
 
 // Two failures in a row before an alert: one failed fetch from a shared runner is too often the runner's own network.
 export const FAILURES_BEFORE_ALERT = 2;
+// The main check runs every minute; a last run older than this means it has stopped.
+export const STALE_MINUTES = 5;
+// The main check, as a target: its state key and the text of its cards.
+export const MAIN_CHECK = { name: 'Cloudflare uptime check', url: 'The every-minute check in cmh-ops' };
 const TIMEOUT_MS = 15_000;
 /** The audience cmh-ops accepts (workers/ops/src/alerts.ts, UPTIME_AUDIENCE). */
 export const AUDIENCE = 'cmh-ops';
@@ -52,8 +64,9 @@ export function parseTargets(text) {
 /**
  * One target's next state and the card it needs, if any, from its last state and this run's result.
  * state: { failures, downSince } (downSince is set once its alert went). result: { up, detail }. now: ISO time.
+ * threshold: failures in a row before the down card.
  */
-export function next(target, state, result, now) {
+export function next(target, state, result, now, threshold = FAILURES_BEFORE_ALERT) {
   const s = { failures: state?.failures ?? 0, downSince: state?.downSince ?? null };
   if (result.up) {
     const card = s.downSince
@@ -68,14 +81,17 @@ export function next(target, state, result, now) {
   }
   const failures = s.failures + 1;
   // At two or more, not just two: a card the flow refused leaves downSince unset, so the next failure tries again.
-  if (failures >= FAILURES_BEFORE_ALERT && !s.downSince) {
+  if (failures >= threshold && !s.downSince) {
     return {
       state: { failures, downSince: now },
       card: {
         kind: 'down',
         title: `Down: ${target.name}`,
         severity: 'attention',
-        facts: [`${target.url} failed ${failures} checks in a row, about 5 minutes apart.`, `Last: ${result.detail}.`],
+        facts: [
+          `${target.url} failed ${failures} check${failures === 1 ? '' : 's'} in a row, about 5 minutes apart.`,
+          `Last: ${result.detail}.`,
+        ],
       },
     };
   }
@@ -139,6 +155,32 @@ export async function oidcToken(env, fetchImpl = fetch) {
   return value;
 }
 
+/**
+ * The main check's state, from cmh-ops' GET /uptime/status with this workflow's OIDC token: up when its last run
+ * finished under STALE_MINUTES ago. Null when it can't be asked (no CMH_OPS_URL or token: run outside GitHub Actions).
+ */
+export async function mainCheck(ctx) {
+  const { opsUrl, env, fetchImpl, now } = ctx;
+  const token = opsUrl ? await oidcToken(env, fetchImpl) : null;
+  if (!opsUrl || !token) return null;
+  try {
+    const res = await fetchImpl(`${opsUrl}/status`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!res.ok) return { up: false, detail: `cmh-ops answered HTTP ${res.status}` };
+    const status = await res.json();
+    const last = Date.parse(status?.lastRun ?? '');
+    if (Number.isNaN(last)) return { up: false, detail: 'it has never finished a run', status };
+    const minutes = Math.floor((now().getTime() - last) / 60_000);
+    return minutes < STALE_MINUTES
+      ? { up: true, detail: `last ran ${minutes} minute${minutes === 1 ? '' : 's'} ago`, status }
+      : { up: false, detail: `it last finished a run ${minutes} minutes ago, at ${status.lastRun} (UTC)`, status };
+  } catch (e) {
+    return { up: false, detail: `cmh-ops didn't answer (${e?.name ?? 'error'}: ${e?.message ?? e})` };
+  }
+}
+
 /** Posts a card's fields to cmh-ops; the bot builds and posts the card. Throws when cmh-ops refuses it. */
 async function post(card, ctx) {
   const { opsUrl, env, fetchImpl, log, now } = ctx;
@@ -176,17 +218,25 @@ export async function main(
   const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {};
   const ctx = { opsUrl: env.CMH_OPS_URL || '', env, fetchImpl, log, now };
 
+  const main = await mainCheck(ctx);
+
   if (argv.includes('--monthly')) {
     const down = targets.filter((t) => state[t.url]?.downSince);
+    const s = main?.status;
     await post(
       {
         kind: 'running',
         title: 'Uptime checks are running',
-        severity: down.length ? 'warning' : 'good',
+        severity: down.length || !main?.up ? 'warning' : 'good',
         facts: [
-          `Watching ${targets.length} address${targets.length === 1 ? '' : 'es'} every 5 minutes: ${targets.map((t) => t.name).join(', ') || 'none yet'}.`,
-          down.length ? `Down now: ${down.map((t) => t.name).join(', ')}.` : 'All are up.',
-          'If this card doesn’t come next month, the checks have stopped: see the cmh-uptime README.',
+          main?.up
+            ? `The every-minute check on Cloudflare is running: it ${main.detail}, checking ${s.checked} address${s.checked === 1 ? '' : 'es'}, ${s.down} down now.`
+            : `The every-minute check on Cloudflare is NOT running: ${main?.detail ?? 'it could not be asked'}. See the cmh-ops README.`,
+          `This backup, from GitHub, checks ${targets.length} address${targets.length === 1 ? '' : 'es'} every 5 minutes at best: ${targets.map((t) => t.name).join(', ') || 'none yet'}.`,
+          down.length
+            ? `Down now, seen from GitHub: ${down.map((t) => t.name).join(', ')}.`
+            : 'All are up, seen from GitHub.',
+          'If this card doesn’t come next month, the backup has stopped: see the cmh-uptime README.',
         ],
       },
       ctx,
@@ -196,11 +246,23 @@ export async function main(
 
   const nextState = {};
   let failed = false;
-  for (const target of targets) {
-    const result = await probe(target, fetchImpl);
-    const step = next(target, state[target.url], result, now().toISOString());
+  // The main check first. Its staleness is already minutes long, so one stale reading is enough for its card.
+  const checks = main ? [{ target: MAIN_CHECK, result: main, threshold: 1 }] : [];
+  for (const target of targets) checks.push({ target, result: await probe(target, fetchImpl) });
+  for (const { target, result, threshold } of checks) {
+    const step = next(target, state[target.url], result, now().toISOString(), threshold);
     nextState[target.url] = step.state;
     log(`${result.up ? 'up' : 'DOWN'}  ${target.name} (${target.url}): ${result.detail}`);
+    if (step.card?.kind === 'down' && target === MAIN_CHECK)
+      step.card.facts.push(
+        'Until it runs again, this backup posts cards for CMH’s own addresses, every 5 minutes at best. Client sites aren’t checked.',
+      );
+    // While the main check runs it has posted this already; the card stays owed here in case the main check stops.
+    if (step.card?.kind === 'down' && target !== MAIN_CHECK && main?.up) {
+      nextState[target.url] = { failures: step.state.failures, downSince: null };
+      log('  not posted: the every-minute check is running and posts its own card');
+      continue;
+    }
     if (step.card) {
       try {
         await post(step.card, ctx);
