@@ -32,12 +32,12 @@ on:
 
 permissions: {}
 
-# Where cards go: the cmh-ops Worker's POST /uptime (cmh-platform workers/ops; AD-101 amendment, 30 Nov 2026), on the
-# production Cloudflare account's workers.dev address (deployed 1 Dec 2026; CMH-ITS-020 CHG-055); the main check's
-# status is GET /uptime/status beside it. Both accept only this workflow's GitHub OIDC token, so the address needs no
-# secrecy.
+# Where cards go: the cmh-ops Worker's POST /uptime (cmh-platform workers/ops; AD-101 amendment, 30 Nov 2026), on its
+# Custom Domain in cmhdigital.com.au, so the zone's edge rules see every request (AD-98 amendment, 6 Dec 2026; it was on
+# workers.dev until then); the main check's status is GET /uptime/status beside it. Both accept only this workflow's
+# GitHub OIDC token, so the address needs no secrecy.
 env:
-  CMH_OPS_URL: https://cmh-ops.calm-queen-0e76.workers.dev/uptime
+  CMH_OPS_URL: https://ops.cmhdigital.com.au/uptime
 
 # One check at a time, so two runs never write the state at once; a queued run waits rather than being dropped.
 concurrency:
